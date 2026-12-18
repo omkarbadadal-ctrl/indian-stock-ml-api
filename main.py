@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import joblib
 import numpy as np
 import pandas as pd
+import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
@@ -29,8 +30,14 @@ except ImportError:  # Allows health/model tests without the optional data provi
 # -----------------------------------------------------------------------------
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = Path(os.getenv("MODEL_BUNDLE_PATH", str(BASE_DIR / "models" / "model_bundle.joblib")))
-METADATA_PATH = Path(os.getenv("MODEL_METADATA_PATH", str(BASE_DIR / "config" / "model_metadata.json")))
+MODEL_DIR = BASE_DIR / "models"
+METADATA_PATH = Path(
+    os.getenv(
+        "MODEL_METADATA_PATH",
+        str(BASE_DIR / "config" / "model_metadata.json"),
+    )
+)
+EXPECTED_SHA_PATH = BASE_DIR / "config" / "model_sha256.txt"
 HISTORICAL_START = "2015-01-01"
 CACHE_TTL_SECONDS = int(os.getenv("DATA_CACHE_TTL_SECONDS", "21600"))  # 6 hours
 IST = ZoneInfo("Asia/Kolkata")
@@ -38,23 +45,217 @@ IST = ZoneInfo("Asia/Kolkata")
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("indian-stock-ml")
 
-if not MODEL_PATH.is_file():
-    raise RuntimeError(f"Trusted model bundle not found at: {MODEL_PATH}")
 if not METADATA_PATH.is_file():
     raise RuntimeError(f"Model metadata not found at: {METADATA_PATH}")
-
-# joblib/pickle artifacts can execute code when loaded. This path must only point
-# to the model artifact supplied with this project, never to user-uploaded files.
-MODEL_BUNDLE_SHA256 = hashlib.sha256(MODEL_PATH.read_bytes()).hexdigest()
-EXPECTED_SHA_PATH = BASE_DIR / "config" / "model_sha256.txt"
-if EXPECTED_SHA_PATH.exists():
-    expected_sha = EXPECTED_SHA_PATH.read_text(encoding="utf-8").strip()
-    if expected_sha and MODEL_BUNDLE_SHA256 != expected_sha:
-        raise RuntimeError("Model bundle SHA-256 check failed; refusing to load artifact.")
 
 with METADATA_PATH.open("r", encoding="utf-8") as f:
     METADATA: dict[str, Any] = json.load(f)
 
+if not EXPECTED_SHA_PATH.is_file():
+    raise RuntimeError(
+        f"Expected model SHA-256 file is missing: {EXPECTED_SHA_PATH}"
+    )
+
+EXPECTED_MODEL_SHA256 = EXPECTED_SHA_PATH.read_text(encoding="utf-8").strip().lower()
+if len(EXPECTED_MODEL_SHA256) != 64 or any(
+    c not in "0123456789abcdef" for c in EXPECTED_MODEL_SHA256
+):
+    raise RuntimeError("config/model_sha256.txt does not contain a valid SHA-256 checksum.")
+
+
+def _download_model_from_github_release(destination: Path) -> Path:
+    """Download the project's pinned model asset from a private GitHub release.
+
+    Required Render secret:
+        GITHUB_TOKEN: fine-grained token with Contents: Read-only access
+
+    Optional environment variables:
+        GITHUB_REPOSITORY: owner/repository
+        GITHUB_RELEASE_TAG: release tag (default: model-v1.0)
+        GITHUB_MODEL_ASSET: release asset filename (default: model_bundle.joblib)
+
+    The downloaded artifact is checked against config/model_sha256.txt before
+    joblib is allowed to load it.
+    """
+    github_token = os.getenv("GITHUB_TOKEN", "").strip()
+    if not github_token:
+        raise RuntimeError(
+            "GITHUB_TOKEN is not configured. Add it as a secret environment "
+            "variable in Render; never put it in source code."
+        )
+
+    repository = os.getenv(
+        "GITHUB_REPOSITORY",
+        "omkarbadadal-ctrl/indian-stock-ml-api",
+    ).strip()
+    release_tag = os.getenv("GITHUB_RELEASE_TAG", "model-v1.0").strip()
+    asset_name = os.getenv("GITHUB_MODEL_ASSET", "model_bundle.joblib").strip()
+
+    if "/" not in repository or not all((release_tag, asset_name)):
+        raise RuntimeError(
+            "Invalid GitHub release configuration. Check GITHUB_REPOSITORY, "
+            "GITHUB_RELEASE_TAG and GITHUB_MODEL_ASSET."
+        )
+
+    api_headers = {
+        "Authorization": f"Bearer {github_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    release_url = (
+        f"https://api.github.com/repos/{repository}/releases/tags/{release_tag}"
+    )
+
+    logger.info(
+        "Looking up model asset '%s' in GitHub release '%s'.",
+        asset_name,
+        release_tag,
+    )
+
+    try:
+        release_response = requests.get(
+            release_url,
+            headers=api_headers,
+            timeout=(15, 45),
+        )
+        release_response.raise_for_status()
+        release_data = release_response.json()
+    except requests.RequestException as exc:
+        detail = "GitHub release lookup failed. Check the token, repository access, release tag and Render outbound connectivity."
+        raise RuntimeError(detail) from exc
+    except ValueError as exc:
+        raise RuntimeError("GitHub returned invalid release metadata.") from exc
+
+    if release_data.get("draft"):
+        raise RuntimeError("The configured GitHub release is still a draft.")
+
+    assets = release_data.get("assets", [])
+    asset = next(
+        (
+            item
+            for item in assets
+            if item.get("name") == asset_name and item.get("state") == "uploaded"
+        ),
+        None,
+    )
+    if asset is None:
+        available = [item.get("name", "<unnamed>") for item in assets]
+        raise RuntimeError(
+            f"Asset '{asset_name}' was not found in release '{release_tag}'. "
+            f"Available assets: {available}"
+        )
+
+    asset_size = int(asset.get("size", 0))
+    max_asset_bytes = 250 * 1024 * 1024
+    if asset_size <= 0 or asset_size > max_asset_bytes:
+        raise RuntimeError(
+            f"Unexpected model asset size ({asset_size} bytes); refusing download."
+        )
+
+    asset_api_url = asset.get("url")
+    if not asset_api_url:
+        raise RuntimeError("GitHub release asset metadata has no API URL.")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = destination.with_name(destination.name + ".part")
+    download_headers = {
+        "Authorization": f"Bearer {github_token}",
+        "Accept": "application/octet-stream",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    logger.info(
+        "Downloading model asset (%.2f MB) from GitHub Releases.",
+        asset_size / (1024 * 1024),
+    )
+
+    digest = hashlib.sha256()
+    downloaded_size = 0
+
+    try:
+        # GitHub may respond with a redirect to a short-lived release-assets URL.
+        # requests follows that redirect; the GitHub token is not needed by the
+        # signed asset host.
+        with requests.get(
+            asset_api_url,
+            headers=download_headers,
+            stream=True,
+            allow_redirects=True,
+            timeout=(30, 300),
+        ) as download_response:
+            download_response.raise_for_status()
+
+            with temporary_path.open("wb") as output:
+                for chunk in download_response.iter_content(
+                    chunk_size=1024 * 1024
+                ):
+                    if not chunk:
+                        continue
+                    downloaded_size += len(chunk)
+                    if downloaded_size > max_asset_bytes:
+                        raise RuntimeError("Downloaded model exceeds the configured size limit.")
+                    output.write(chunk)
+                    digest.update(chunk)
+
+        if downloaded_size != asset_size:
+            raise RuntimeError(
+                f"Downloaded model size mismatch: GitHub reported {asset_size} bytes, "
+                f"received {downloaded_size} bytes."
+            )
+
+        actual_sha256 = digest.hexdigest()
+        if actual_sha256 != EXPECTED_MODEL_SHA256:
+            raise RuntimeError(
+                "Downloaded model SHA-256 does not match config/model_sha256.txt. "
+                "The artifact will not be loaded."
+            )
+
+        # If GitHub provides an asset digest, verify that as an additional check.
+        github_digest = asset.get("digest")
+        if github_digest and github_digest.lower() != f"sha256:{actual_sha256}":
+            raise RuntimeError("GitHub release asset digest verification failed.")
+
+        temporary_path.replace(destination)
+        logger.info("Model download and SHA-256 verification succeeded.")
+        return destination
+
+    except Exception:
+        if temporary_path.exists():
+            temporary_path.unlink()
+        raise
+
+
+# Prefer a model already present locally. On Render, the model is intentionally
+# not committed to the repository; it is fetched from the private GitHub release.
+configured_model_path = os.getenv("MODEL_BUNDLE_PATH", "").strip()
+if configured_model_path:
+    MODEL_PATH = Path(configured_model_path)
+    if not MODEL_PATH.is_file():
+        raise RuntimeError(
+            f"MODEL_BUNDLE_PATH was explicitly configured but does not exist: {MODEL_PATH}"
+        )
+elif (MODEL_DIR / "model_bundle.joblib").is_file():
+    MODEL_PATH = MODEL_DIR / "model_bundle.joblib"
+else:
+    MODEL_PATH = Path(
+        os.getenv(
+            "MODEL_DOWNLOAD_PATH",
+            "/tmp/indian_stock_ml_model_bundle.joblib",
+        )
+    )
+    _download_model_from_github_release(MODEL_PATH)
+
+if not MODEL_PATH.is_file():
+    raise RuntimeError(f"Trusted model bundle not found at: {MODEL_PATH}")
+
+MODEL_BUNDLE_SHA256 = hashlib.sha256(MODEL_PATH.read_bytes()).hexdigest()
+if MODEL_BUNDLE_SHA256 != EXPECTED_MODEL_SHA256:
+    raise RuntimeError(
+        "Model bundle SHA-256 check failed; refusing to load this artifact."
+    )
+
+# joblib/pickle artifacts can execute code when loaded. Only load this trusted,
+# checksum-verified artifact; never accept arbitrary user-uploaded model files.
 MODEL_BUNDLE: dict[str, Any] = joblib.load(MODEL_PATH)
 MODELS: dict[str, dict[int, Any]] = MODEL_BUNDLE["models"]
 INDUSTRY_MAP: dict[str, str] = {
