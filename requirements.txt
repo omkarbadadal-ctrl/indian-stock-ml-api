@@ -1,0 +1,12 @@
+# Versions matched to the supplied Colab/model artifact where recorded.
+# Python runtime: 3.13.5 (see .python-version)
+numpy==2.4.6
+pandas==2.2.3
+scikit-learn==1.6.1
+xgboost==3.4.1
+joblib==1.5.3
+yfinance==0.2.66
+fastapi==0.128.2
+uvicorn[standard]==0.48.0
+pydantic==2.12.5
+requests==2.32.5
